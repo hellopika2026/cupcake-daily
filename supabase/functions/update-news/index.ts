@@ -2,12 +2,14 @@
 // Gọi bằng 2 cách: (1) nút "Cập nhật tin ngay" ở trang quản trị (gửi mật khẩu admin),
 //                  (2) lịch tự động pg_cron (gửi header x-cron-secret).
 // Khóa Gemini nằm trong Supabase Secrets (GEMINI_API_KEY), không nằm ở trang web.
-// Chỉ dùng 2 model trong MODELS: model chính trước, model dự phòng khi model chính quá tải. Không dùng model nào khác.
+// Chỉ dùng các model trong MODELS: model chính trước, model dự phòng khi model chính quá tải.
 
-const MODELS = ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]; // thử lần lượt; gemini-2.5-flash đang ổn định nhất, các model 3.x hay báo quá tải
+const MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]; // thử lần lượt. gemini-2.5-flash đã bị Google ngừng (404, từ 1/12/2026 tự chuyển sang 3.5-flash-lite) nên bỏ
 const API = "https://aihot.news/api/v1";
 const UA = "Mozilla/5.0 (compatible; CupcakeDailyBot/2.0; +personal-reader)";
 const MAX_NEW = 30; // số bài mới tối đa mỗi lần chạy (bài còn lại sẽ được lấy ở lần sau)
+const DIAG: Record<string, number> = {}; // đếm lý do dịch hỏng trong 1 lần chạy (ghi vào ghi chú)
+const diag = (k: string, n = 1) => { DIAG[k] = (DIAG[k] || 0) + n; };
 let T0 = Date.now(); const BUDGET = 100_000; // quá 100 giây thì dừng thử lại (hàm chỉ được chạy tối đa ~150 giây)
 
 const CORS = {
@@ -94,11 +96,12 @@ Chỉ trả về bản dịch cuối cùng, không giải thích thêm.
 - Trả về DUY NHẤT một mảng JSON, mỗi phần tử có đúng các khóa của đầu vào (giữ nguyên "id"; các trường còn lại là bản dịch tiếng Việt cuối cùng).`;
 const HAN = /[\u3400-\u9fff]/; // còn sót chữ Hán thì coi là chưa đạt
 type Tr = { id: string; title?: string; summary?: string; reason?: string; source?: string };
-async function gemini(items: Tr[], key: string): Promise<Map<string, Tr>> {
+async function gemini(items: Tr[], keys: string[], offset = 0): Promise<Map<string, Tr>> {
   const userText = "BÀI CẦN DỊCH:\n" + JSON.stringify(items);
   let lastErr = "";
   let fallback: Map<string, Tr> | null = null; // kết quả tốt nhất nếu thử mãi vẫn còn vài bài sót chữ Hán
   for (let attempt = 0; attempt < 8; attempt++) {
+    const key = keys[(offset + attempt) % keys.length]; // có 2 khóa thì mỗi lượt thử đổi khóa (hạn mức riêng)
     for (const model of MODELS) {
       if (Date.now() - T0 > BUDGET) { if (fallback) return fallback; throw new Error(lastErr || "Hết thời gian chờ dịch"); }
       let r: Response;
@@ -111,8 +114,8 @@ async function gemini(items: Tr[], key: string): Promise<Map<string, Tr>> {
           contents: [{ role: "user", parts: [{ text: userText }] }],
           generationConfig: { responseMimeType: "application/json", temperature: 0.2, thinkingConfig: { thinkingBudget: 1024 } },
         }),
-      }); } catch (e) { lastErr = `Gemini ${model}: ${(e as Error).name}`; continue; }
-      if (!r.ok) { lastErr = `Gemini ${model}: HTTP ${r.status}`; if (r.status === 429 || r.status >= 500) { await new Promise((s) => setTimeout(s, 2500)); continue; } continue; }
+      }); } catch (e) { lastErr = `Gemini ${model}: ${(e as Error).name}`; diag((e as Error).name === "TimeoutError" ? "timeout" : "mạng"); continue; }
+      if (!r.ok) { lastErr = `Gemini ${model}: HTTP ${r.status}`; diag("HTTP" + r.status + " " + model); if (r.status === 429 || r.status >= 500) { await new Promise((s) => setTimeout(s, 2500)); continue; } continue; }
       try {
         const j = await r.json();
         const txt = (j.candidates?.[0]?.content?.parts || []).map((p: { text?: string }) => p.text || "").join("");
@@ -121,28 +124,55 @@ async function gemini(items: Tr[], key: string): Promise<Map<string, Tr>> {
         let bad = 0;
         for (const x of Array.isArray(arr) ? arr : []) {
           if (!x || typeof x.id !== "string") continue;
-          if (HAN.test(`${x.title ?? ""}${x.summary ?? ""}${x.reason ?? ""}${x.source ?? ""}`)) { bad++; continue; } // còn chữ Hán: bỏ, lần sau dịch lại
+          // Tên nguồn là tên thương hiệu (vd "IT之家") nên được phép còn chữ Hán: đổi tên quen thuộc, còn lại bỏ trống để dùng tên gốc. Chỉ kiểm tra chữ Hán ở phần nội dung.
+          if (typeof x.source === "string") { x.source = x.source.replace(/IT之家/g, "IT Home"); if (HAN.test(x.source)) x.source = ""; }
+          if (HAN.test(`${x.title ?? ""}${x.summary ?? ""}${x.reason ?? ""}`)) { bad++; continue; } // còn chữ Hán: bỏ, lần sau dịch lại
           out.set(x.id, x);
         }
-        if (!bad) return out;
+        const lack = items.filter((x) => !out.has(x.id)).length - bad;
+        if (bad) diag("sót chữ Hán", bad);
+        if (lack > 0) diag("model trả thiếu", lack);
+        if (!bad && lack <= 0) return out;
+        if (!bad) { lastErr = `model trả thiếu ${lack} bài (${model})`; if (!fallback || out.size > fallback.size) fallback = out; if (attempt >= 2) return fallback; continue; }
         lastErr = `${bad} bài còn sót chữ Hán sau khi dịch (${model})`;
         if (!fallback || out.size > fallback.size) fallback = out;
         if (attempt >= 2) return fallback; // đã thử đủ, giữ các bài đạt, bài sót sẽ được dịch lại ở lần cập nhật sau
-      } catch (e) { lastErr = `Không đọc được kết quả dịch (${model}): ` + (e as Error).message; }
+      } catch (e) { lastErr = `Không đọc được kết quả dịch (${model}): ` + (e as Error).message; diag("JSON hỏng"); }
     }
   }
   if (fallback) return fallback;
   throw new Error(lastErr || "Dịch thất bại");
+}
+const BATCH = 5; // số bài mỗi lần gọi dịch (lô nhỏ thì ít sót chữ Hán, lỗi cũng chỉ mất ít bài)
+// Dịch cả danh sách: chia lô nhỏ chạy song song (lô chẵn/lẻ ưu tiên 2 khóa khác nhau), bài nào sót thì dịch lại riêng từng bài.
+async function translateAll(items: Tr[], keys: string[], errs: string[]): Promise<Map<string, Tr>> {
+  const all = new Map<string, Tr>();
+  const chunks: Tr[][] = [];
+  for (let k = 0; k < items.length; k += BATCH) chunks.push(items.slice(k, k + BATCH));
+  await Promise.all(chunks.map(async (c, ci) => {
+    try { (await gemini(c, keys, ci)).forEach((v, id) => all.set(id, v)); }
+    catch (e) { errs.push((e as Error).message); }
+    const miss = c.filter((x) => !all.has(x.id));
+    if (miss.length && Date.now() - T0 < BUDGET) {
+      await Promise.all(miss.map(async (x, mi) => {
+        try { (await gemini([x], keys, ci + mi + 1)).forEach((v, id) => all.set(id, v)); }
+        catch (e) { errs.push((e as Error).message); }
+      }));
+    }
+  }));
+  return all;
 }
 const clean = (s: unknown) => (typeof s === "string" ? s.trim() : "");
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   T0 = Date.now();
+  for (const k of Object.keys(DIAG)) delete DIAG[k];
   const base = Deno.env.get("SUPABASE_URL")!;
   const anon = Deno.env.get("SUPABASE_ANON_KEY")!;
   const svc = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const gkey = Deno.env.get("GEMINI_API_KEY") || "";
+  const keys = [gkey, Deno.env.get("GEMINI_API_KEY_2") || ""].filter(Boolean); // khóa thứ 2 là tùy chọn
   const cron = Deno.env.get("CRON_SECRET") || "";
   const H = { apikey: svc, Authorization: "Bearer " + svc, "Content-Type": "application/json" };
   let by = "manual";
@@ -179,31 +209,32 @@ Deno.serve(async (req) => {
       const gone = pend.filter((p) => !byId.has(p.external_id));
       // bài không còn trong API (quá cũ): không dịch lại được, giữ bản dịch cũ và đánh dấu để khỏi thử lại mãi
       if (!pageErr) for (const g of gone) await fetch(`${base}/rest/v1/articles?id=eq.${g.id}`, { method: "PATCH", headers: H, body: JSON.stringify({ tr_v2: true }) });
-      const chunks: typeof found[] = [];
-      for (let k = 0; k < found.length; k += 8) chunks.push(found.slice(k, k + 8));
-      let done = 0, lastErr = "";
-      await Promise.all(chunks.map(async (c) => {
-        const input = c.map((p) => { const i = byId.get(p.external_id); return { id: String(i.id), title: i.title, summary: i.summary, reason: i.reason || "", source: i.source?.name || "" }; });
-        try {
-          const tr = await gemini(input, gkey);
-          for (const p of c) {
-            const x = tr.get(String(p.external_id)); const title = clean(x?.title), summary = clean(x?.summary);
-            if (!title || !summary) continue;
-            const r = await fetch(`${base}/rest/v1/articles?id=eq.${p.id}`, { method: "PATCH", headers: H, body: JSON.stringify({ title_vi: title, summary_vi: summary, reason_vi: clean(x?.reason) || null, source_name: clean(x?.source) || byId.get(p.external_id).source?.name || null, tr_v2: true }) });
-            if (r.ok) done++;
-          }
-        } catch (e) { lastErr = (e as Error).message; }
-      }));
+      let done = 0; const errs0: string[] = [];
+      const input0 = found.map((p) => { const i = byId.get(p.external_id); return { id: String(i.id), title: i.title, summary: i.summary, reason: i.reason || "", source: i.source?.name || "" }; });
+      const tr0 = await translateAll(input0, keys, errs0);
+      for (const p of found) {
+        const x = tr0.get(String(p.external_id)); const title = clean(x?.title), summary = clean(x?.summary);
+        if (!title || !summary) continue;
+        const r = await fetch(`${base}/rest/v1/articles?id=eq.${p.id}`, { method: "PATCH", headers: H, body: JSON.stringify({ title_vi: title, summary_vi: summary, reason_vi: clean(x?.reason) || null, source_name: clean(x?.source) || byId.get(p.external_id).source?.name || null, tr_v2: true }) });
+        if (r.ok) done++;
+      }
+      const lastErr = errs0[errs0.length - 1] || "";
       const left = await fetch(`${base}/rest/v1/articles?select=id&tr_v2=eq.false&external_id=not.is.null&limit=1000`, { headers: H }).then((r) => r.json());
       return json({ ok: true, retranslated: done, unavailable: pageErr ? 0 : gone.length, remaining: Array.isArray(left) ? left.length : -1, pageErr, lastErr });
     }
 
     // 2) Lấy tin và chủ đề nóng từ API
     const [itemsRes, hotRes] = await Promise.all([
-      getText(`${API}/items?limit=50`, 25000, 3_000_000).then(JSON.parse),
+      getText(`${API}/items?mode=all&limit=50`, 25000, 3_000_000).then(JSON.parse),
       getText(`${API}/hot-topics`, 25000, 1_000_000).then(JSON.parse).catch(() => null),
     ]);
     const items: any[] = Array.isArray(itemsRes?.items) ? itemsRes.items : [];
+    // Chủ đề nóng: bắt đầu dịch ngay (song song với dịch bài) để không bị hết giờ khi dịch bài tốn thời gian
+    const topics: any[] = Array.isArray(hotRes?.items) ? hotRes.items : [];
+    const hotErrs: string[] = [];
+    const hotTr: Promise<Map<string, Tr>> = topics.length
+      ? gemini(topics.map((t) => ({ id: String(t.id), title: t.title, source: t.source?.name || "" })), keys, 1).catch((e) => { hotErrs.push("chủ đề nóng: " + (e as Error).message); return new Map<string, Tr>(); })
+      : Promise.resolve(new Map<string, Tr>());
 
     // 3) Bỏ bài đã có hoặc đã bị xóa
     const q = (a: string[]) => "(" + a.map((x) => '"' + x.replace(/"/g, "") + '"').join(",") + ")";
@@ -218,15 +249,9 @@ Deno.serve(async (req) => {
     const fresh = items.filter((i) => i.id && i.title && i.summary && i.links?.original && !haveIds.has(i.id) && !goneLinks.has(i.links.original)).slice(0, MAX_NEW);
 
     // 4) Dịch (chia lô 15 bài) + lấy ảnh song song
-    const trs = new Map<string, Tr>();
-    let transErr = "";
-    const chunks: any[][] = [];
-    for (let k = 0; k < fresh.length; k += 8) chunks.push(fresh.slice(k, k + 8));
-    await Promise.all(chunks.map(async (c) => {
-      const chunk = c.map((i) => ({ id: String(i.id), title: i.title, summary: i.summary, reason: i.reason || "", source: i.source?.name || "" }));
-      try { (await gemini(chunk, gkey)).forEach((v, id) => trs.set(id, v)); }
-      catch (e) { transErr = (e as Error).message; } // lô này dịch lỗi: bỏ qua, các bài sẽ được lấy lại ở lần sau
-    }));
+    const errs: string[] = [];
+    const trs = await translateAll(fresh.map((i) => ({ id: String(i.id), title: i.title, summary: i.summary, reason: i.reason || "", source: i.source?.name || "" })), keys, errs);
+    const transErr = errs[errs.length - 1] || "";
 
     if (fresh.length && !trs.size) throw new Error(transErr || "Dịch thất bại");
     const now = Date.now();
@@ -257,9 +282,8 @@ Deno.serve(async (req) => {
 
     // 5) Chủ đề nóng: dịch tiêu đề rồi thay toàn bộ danh sách
     let hot = 0;
-    const topics: any[] = Array.isArray(hotRes?.items) ? hotRes.items : [];
     if (topics.length) {
-      const tr = await gemini(topics.map((t) => ({ id: String(t.id), title: t.title, source: t.source?.name || "" })), gkey).catch(() => new Map<string, Tr>());
+      const tr = await hotTr; errs.push(...hotErrs);
       const hrows = topics.map((t) => {
         const x = tr.get(String(t.id)); const title = clean(x?.title);
         return title ? { rank: t.rank, external_id: String(t.id), title_vi: title, source_name: clean(x?.source) || t.source?.name || null,
@@ -305,7 +329,7 @@ Deno.serve(async (req) => {
     // 6) Ghi lại lần chạy (trang đọc dùng để hiện "Cập nhật lần cuối")
     await fetch(`${base}/rest/v1/runs`, { method: "POST", headers: H, body: JSON.stringify({
       by_whom: by, ok: true, found: items.length, added, finished_at: new Date().toISOString(),
-      note: `Chủ đề nóng: ${hot}; ảnh: ${imgOk}` + (skipped ? `; bỏ qua ${skipped} bài dịch lỗi` : "") }) });
+      note: `Chủ đề nóng: ${hot}; ảnh: ${imgOk}` + (skipped ? `; bỏ qua ${skipped} bài dịch lỗi` : "") + (Object.keys(DIAG).length ? `; chẩn đoán: ${Object.entries(DIAG).map(([k, v]) => k + "=" + v).join(", ")}` : "") + (errs.length ? `; lỗi: ${[...new Set(errs)].join(" | ").slice(0, 250)}` : "") }) });
     return json({ ok: true, found: items.length, added, hot, skipped, images: imgOk });
   } catch (e) {
     const msg = (e as Error).message || String(e);
